@@ -1,0 +1,54 @@
+name: build-unsigned-ipa
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 注入 MFi 身份（来自 Secrets）
+        env:
+          MFI_CERT_P7B: ${{ secrets.MFI_CERT_P7B }}
+          MFI_LEAF_CER: ${{ secrets.MFI_LEAF_CER }}
+          MFI_X963: ${{ secrets.MFI_X963 }}
+        run: |
+          python3 - <<'PY'
+          import base64, os
+          os.makedirs('App/BundledIdentity', exist_ok=True)
+          for env, name in [('MFI_CERT_P7B','certificate.p7b'),('MFI_LEAF_CER','leaf.cer'),('MFI_X963','private.x963')]:
+              data = base64.b64decode(os.environ[env])
+              open('App/BundledIdentity/' + name, 'wb').write(data)
+              print(name, len(data), 'bytes')
+          PY
+
+      - name: 生成 Xcode 工程
+        run: python3 Tools/generate_project.py
+
+      - name: 编译（未签名 arm64 Release）
+        run: |
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC \
+            -derivedDataPath build/source | tail -60
+
+      - name: 打包 IPA
+        run: |
+          APP=build/source/Build/Products/Release-iphoneos/TDSCarKit.app
+          ls -la "$APP"
+          echo "--- 身份文件是否打进包 ---"
+          ls -la "$APP" | grep -Ei "cer|p7b|x963" || echo "!! 缺少身份文件"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry ../CarWithin-fixed-unsigned.ipa Payload
+          cd .. && ls -la CarWithin-fixed-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-fixed-unsigned
+          path: CarWithin-fixed-unsigned.ipa
+          if-no-files-found: error
